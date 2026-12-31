@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2
+
+### Patch Changes
+
+- Use less than half the CPU per request. MCP requests no longer build an MCP SDK server, and a small parser reads well-formed pages. More pages render within the free plan's CPU limit.
+
+- Answer malformed MCP requests with status 400, 406 or 415. Before, they got 502.
+
 ## 1.4.1
 
 ### Patch Changes
