@@ -64,14 +64,13 @@
     "build:check": "wrangler deploy --dry-run --outdir=.wrangler/dry-run"
   },
   "dependencies": {
-    "@hono/mcp": "^0.1.2",
-    "@modelcontextprotocol/sdk": "^1.17.4",
     "domhandler": "^5.0.3",
     "entities": "^7.0.1",
     "hono": "^4.9.4",
     "htmlparser2": "^10.1.0",
     "tsx": "^4.22.4",
-    "zod": "^3"
+    "zod": "^3",
+    "zod-to-json-schema": "^3.25.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.2.2",
