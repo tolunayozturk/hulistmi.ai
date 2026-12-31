@@ -67,7 +67,7 @@
     "@hono/mcp": "^0.1.2",
     "@modelcontextprotocol/sdk": "^1.17.4",
     "domhandler": "^5.0.3",
-    "domutils": "^3.2.2",
+    "entities": "^7.0.1",
     "hono": "^4.9.4",
     "htmlparser2": "^10.1.0",
     "tsx": "^4.22.4",
