@@ -1,5 +1,5 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import { fetchHarmonyOSCatalog, renderCatalogMarkdown } from "./catalog";
 import { SUPPORTED_CATALOGS } from "./catalog-name";
 import { assertRenderedMarkdownWithinLimit } from "./fetch";
@@ -65,38 +65,52 @@ export const TOOL_DEFINITIONS = {
   },
 } as const;
 
-export function createMcpServer(origin: string): McpServer {
-  const server = new McpServer(MCP_SERVER_INFO);
-  server.registerTool(
+interface Tool {
+  title: string;
+  inputSchema: z.ZodTypeAny;
+  /** Validates the arguments, then returns the Markdown the tool answers with. */
+  run(args: unknown, origin: string): Promise<string>;
+}
+
+function defineTool<Shape extends z.ZodRawShape>(
+  name: ToolName,
+  title: string,
+  shape: Shape,
+  handler: (
+    args: z.output<z.ZodObject<Shape>>,
+    origin: string,
+  ) => Promise<string>,
+): Tool {
+  const inputSchema = z.object(shape);
+  return {
+    title,
+    inputSchema,
+    async run(args, origin) {
+      const parsed = inputSchema.safeParse(args);
+      if (!parsed.success)
+        throw new Error(
+          `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: ${parsed.error.message}`,
+        );
+      return handler(parsed.data, origin);
+    },
+  };
+}
+
+type ToolName = keyof typeof TOOL_DEFINITIONS;
+
+const TOOLS: Record<ToolName, Tool> = {
+  searchHarmonyOSDocumentation: defineTool(
     "searchHarmonyOSDocumentation",
-    {
-      title: "Search HarmonyOS Documentation",
-      description: TOOL_DEFINITIONS.searchHarmonyOSDocumentation.description,
-      inputSchema: SEARCH_INPUT_SCHEMA,
-      annotations: readOnlyAnnotations,
-    },
-    async ({ query, language }) => ({
-      content: [
-        {
-          type: "text",
-          text: assertRenderedMarkdownWithinLimit(
-            renderSearchMarkdown(
-              await searchHarmonyOSDocs(query, language, origin),
-            ),
-          ),
-        },
-      ],
-    }),
-  );
-  server.registerTool(
+    "Search HarmonyOS Documentation",
+    SEARCH_INPUT_SCHEMA,
+    async ({ query, language }, origin) =>
+      renderSearchMarkdown(await searchHarmonyOSDocs(query, language, origin)),
+  ),
+  fetchHarmonyOSDocumentation: defineTool(
     "fetchHarmonyOSDocumentation",
-    {
-      title: "Fetch HarmonyOS Documentation",
-      description: TOOL_DEFINITIONS.fetchHarmonyOSDocumentation.description,
-      inputSchema: FETCH_DOC_INPUT_SCHEMA,
-      annotations: readOnlyAnnotations,
-    },
-    async ({ path, language }) => {
+    "Fetch HarmonyOS Documentation",
+    FETCH_DOC_INPUT_SCHEMA,
+    async ({ path, language }, origin) => {
       // A URL or /consumer/{en|cn}/doc/ path names the language; `language` is for
       // a bare <catalog>/<path>.
       const page = parseDocsInput(path);
@@ -107,34 +121,57 @@ export function createMcpServer(origin: string): McpServer {
         page.language ?? language,
         origin,
       );
-      return {
-        content: [
-          { type: "text", text: assertRenderedMarkdownWithinLimit(content) },
-        ],
-      };
+      return content;
     },
-  );
-  server.registerTool(
+  ),
+  fetchHarmonyOSCatalog: defineTool(
     "fetchHarmonyOSCatalog",
-    {
-      title: "Fetch HarmonyOS Catalog",
-      description: TOOL_DEFINITIONS.fetchHarmonyOSCatalog.description,
-      inputSchema: FETCH_CATALOG_INPUT_SCHEMA,
-      annotations: readOnlyAnnotations,
-    },
-    async ({ catalogName, language, depth }) => ({
-      content: [
-        {
-          type: "text",
-          text: assertRenderedMarkdownWithinLimit(
-            renderCatalogMarkdown(
-              await fetchHarmonyOSCatalog(catalogName, language, origin),
-              depth,
-            ),
-          ),
-        },
-      ],
+    "Fetch HarmonyOS Catalog",
+    FETCH_CATALOG_INPUT_SCHEMA,
+    async ({ catalogName, language, depth }, origin) =>
+      renderCatalogMarkdown(
+        await fetchHarmonyOSCatalog(catalogName, language, origin),
+        depth,
+      ),
+  ),
+};
+
+/** The tools/list result, built once: start-up time is not charged to a request. */
+export const TOOL_LIST = {
+  tools: Object.entries(TOOLS).map(([name, { title, inputSchema }]) => ({
+    name,
+    title,
+    description: TOOL_DEFINITIONS[name as ToolName].description,
+    inputSchema: zodToJsonSchema(inputSchema, {
+      strictUnions: true,
+      pipeStrategy: "input",
     }),
-  );
-  return server;
+    annotations: readOnlyAnnotations,
+  })),
+};
+
+interface ToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: true;
+}
+
+/** Runs a tool. A failure is a result too, so the model can read what went wrong. */
+export async function callTool(
+  name: string,
+  args: unknown,
+  origin: string,
+): Promise<ToolResult> {
+  try {
+    if (!Object.hasOwn(TOOLS, name))
+      throw new Error(`MCP error -32602: Tool ${name} not found`);
+    const text = await TOOLS[name as ToolName].run(args, origin);
+    return {
+      content: [
+        { type: "text", text: assertRenderedMarkdownWithinLimit(text) },
+      ],
+    };
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    return { content: [{ type: "text", text }], isError: true };
+  }
 }

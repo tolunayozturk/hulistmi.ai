@@ -1,4 +1,3 @@
-import { StreamableHTTPTransport } from "@hono/mcp";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { PatternRouter } from "hono/router/pattern-router";
@@ -6,14 +5,14 @@ import { fetchHarmonyOSCatalog, renderCatalogMarkdown } from "./lib/catalog";
 import { type CatalogName, isCatalogName } from "./lib/catalog-name";
 import {
   assertRenderedMarkdownWithinLimit,
-  MAX_MCP_REQUEST_BYTES,
   NotFoundError,
   UpstreamPolicyError,
   UpstreamSizeError,
 } from "./lib/fetch";
 import { fetchAndRenderCatalogPage } from "./lib/generic";
 import { DEFAULT_LANGUAGE, isLanguage, type Language } from "./lib/language";
-import { createMcpServer, MCP_SERVER_INFO } from "./lib/mcp";
+import { MCP_SERVER_INFO } from "./lib/mcp";
+import { handleMcpRequest } from "./lib/mcp-http";
 import {
   hulistmiUserAgent,
   InvalidOriginError,
@@ -85,38 +84,6 @@ function withoutImageSignatures(markdown: string): string {
   return markdown
     .replace(/(HW-CC-Date=\d{8})[^&)\s]*/g, "$1")
     .replace(/(HW-CC-Sign=)[^&)\s]*/g, "$1");
-}
-
-async function assertMcpBodyWithinLimit(
-  request: Request,
-): Promise<Response | null> {
-  if (request.method === "GET" || request.method === "HEAD") return null;
-  const declared = Number(request.headers.get("Content-Length") ?? "NaN");
-  if (!Number.isFinite(declared) || declared > MAX_MCP_REQUEST_BYTES)
-    return bodyTooLarge();
-  const reader = request.clone().body?.getReader();
-  if (!reader) return null;
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_MCP_REQUEST_BYTES) {
-      await reader.cancel();
-      return bodyTooLarge();
-    }
-  }
-  return null;
-}
-
-function bodyTooLarge(): Response {
-  return new Response(JSON.stringify({ error: "Request body too large" }), {
-    status: 413,
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "no-store",
-    },
-  });
 }
 
 async function renderDocument(
@@ -282,48 +249,7 @@ async function serveSkill(c: Context): Promise<Response> {
 app.get("/SKILL.md", serveSkill);
 app.get(`/.well-known/agent-skills/${SKILL_NAME}/SKILL.md`, serveSkill);
 
-// Each request gets a new server, so nothing could ever write to a stream opened
-// by GET. The transport spec says a server without one answers 405.
-app.get("/mcp", (c) =>
-  c.json(
-    {
-      jsonrpc: "2.0",
-      error: { code: -32000, message: "Method not allowed" },
-      id: null,
-    },
-    405,
-    { Allow: "POST, DELETE", "Cache-Control": "no-store" },
-  ),
-);
-
-app.all("/mcp", async (c) => {
-  const tooLarge = await assertMcpBodyWithinLimit(c.req.raw);
-  if (tooLarge) return tooLarge;
-  // The rate limit counts requests, so a request carries one message: the
-  // transport would run every call in a JSON-RPC batch. MCP 2025-06-18 removed
-  // batching. The body is cached, so the transport reads it again; a body that is
-  // not JSON is left for the transport to reject.
-  if (c.req.method === "POST") {
-    const body = await c.req.json().catch(() => undefined);
-    if (Array.isArray(body))
-      return c.json(
-        {
-          jsonrpc: "2.0",
-          error: {
-            code: -32600,
-            message: "JSON-RPC batches are not supported",
-          },
-          id: null,
-        },
-        400,
-        { "Cache-Control": "no-store" },
-      );
-  }
-  const mcpServer = createMcpServer(origin(c));
-  const transport = new StreamableHTTPTransport();
-  await mcpServer.connect(transport);
-  return transport.handleRequest(c);
-});
+app.all("/mcp", (c) => handleMcpRequest(c.req.raw, origin(c)));
 
 app.onError((err, c) => {
   c.header("Cache-Control", "no-store");

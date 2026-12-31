@@ -11,6 +11,7 @@ export class ValidationError extends Error {}
 const HUAWEI_DOCUMENT_NOT_FOUND = "92531031";
 export const UPSTREAM_TIMEOUT_MS = 10_000;
 export const MAX_UPSTREAM_RESPONSE_BYTES = 1_048_576;
+const READ_BUFFER_BYTES = 131_072;
 export const MAX_RENDERED_MARKDOWN_BYTES = 524_288;
 export const MAX_MCP_REQUEST_BYTES = 131_072;
 
@@ -78,6 +79,14 @@ function verifiedHeaders(
   return headers;
 }
 
+// `min` is in the Streams standard, but not in the Workers types yet.
+interface MinimumReader {
+  read(
+    view: Uint8Array<ArrayBuffer>,
+    options: { min: number },
+  ): Promise<{ done: boolean; value?: Uint8Array<ArrayBuffer> }>;
+}
+
 async function readCappedText(
   response: Response,
   maxBytes: number,
@@ -89,29 +98,32 @@ async function readCappedText(
     );
   if (!response.body) return response.text();
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
+  // Every read costs CPU, and a default reader returns whatever has arrived, often a
+  // few kilobytes. `min` waits for a full buffer; a runtime without it only reads
+  // more often.
+  const reader = response.body.getReader({ mode: "byob" });
+  const decoder = new TextDecoder();
+  let buffer = new ArrayBuffer(READ_BUFFER_BYTES);
+  let text = "";
   let total = 0;
   while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      throw new UpstreamSizeError(
-        "Huawei upstream response exceeded maximum size",
-      );
+    const { done, value } = await (reader as MinimumReader).read(
+      new Uint8Array(buffer),
+      { min: READ_BUFFER_BYTES },
+    );
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new UpstreamSizeError(
+          "Huawei upstream response exceeded maximum size",
+        );
+      }
+      text += decoder.decode(value, { stream: true });
+      buffer = value.buffer;
     }
-    chunks.push(value);
+    if (done) return text + decoder.decode();
   }
-
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
 }
 
 export async function fetchHuaweiJson<T>(
@@ -165,7 +177,9 @@ export async function fetchHuaweiJson<T>(
 }
 
 export function assertRenderedMarkdownWithinLimit(content: string): string {
+  // A UTF-16 code unit takes at most three bytes in UTF-8, so most pages need no count.
   if (
+    content.length * 3 > MAX_RENDERED_MARKDOWN_BYTES &&
     new TextEncoder().encode(content).byteLength > MAX_RENDERED_MARKDOWN_BYTES
   ) {
     throw new UpstreamSizeError("Rendered markdown exceeded maximum size");
